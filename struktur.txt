@@ -1,0 +1,19 @@
+pc-agent\
+├── .venv\                # Virtual environment Python
+├── .env                  # GEMINI_API_KEY & GEMINI_MODEL=gemini-3.5-flash-lite
+├── .gitignore            # Abaikan .env, .venv, __pycache__
+├── requirements.txt      # google-genai, python-dotenv
+├── main.py               # Entry point CLI + handler perintah /model, /clear, /exit
+├── config.py             # Load env, max_steps, dan folder kerja target
+├── agent\
+│   ├── __init__.py
+│   ├── client.py         # Wrapper API (chat/tool calling + ambil daftar model)
+│   └── loop.py           # Inti agent loop + deteksi loop macet
+├── tools\
+│    ├── __init__.py
+│    └── shell.py          # Eksekusi PowerShell via subprocess dengan timeout
+└── ui
+│   ├── __init__.py
+│   └── colors.py 
+
+.\.venv\Scripts\python.exe main.py
