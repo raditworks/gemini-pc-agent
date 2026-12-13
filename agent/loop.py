@@ -4,18 +4,41 @@ import re
 from pathlib import Path
 from google import genai
 from google.genai import types
-from agent.client import generate_step, get_shell_tool_declaration
+from agent.client import generate_step, get_agent_tools
+from tools.doc_inspect import (
+    DOC_EXTS,
+    MAX_DOC_BYTES,
+    extract_document_payload,
+    find_exact_document,
+    find_similar_documents,
+)
 from tools.shell import is_risky_command, run_shell
+from tools.web_inspect import inspect_url, review_site_pages
+from ui.clipboard_img import IMAGE_EXTS, MAX_IMAGE_BYTES
 from ui.colors import ACTIVE_THEME
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-IMAGE_PATH_PATTERN = re.compile(
-    r"""(?:["']([^"']+\.(?:png|jpe?g|webp|gif))["']|([^\s"']+\.(?:png|jpe?g|webp|gif)))""",
-    re.IGNORECASE,
+# Mencocokkan:
+# 1) &"nama file.jpg" atau &'nama file.jpg' atau &nama_file.jpg (dengan ekstensi)
+# 2) &"nama mirip" atau &'nama mirip' atau &nama_mirip (tanpa ekstensi, berhenti sebelum spasi/kutip)
+AND_TOKEN_PATTERN = re.compile(
+    r"""(?<!\S)&(?:
+        "([^"]+)"
+        | '([^']+)'
+        | ([^\s"']+)
+    )""",
+    re.VERBOSE,
 )
-MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB
-GENERIC_IMAGE_WORDS = re.compile(
-    r"\b(gambar|foto|image|img|screenshot)\b", re.IGNORECASE
+
+# Mencocokkan:
+# 1) ^"nama file.pdf" atau ^'nama file.pdf' atau ^nama_file.docx (dengan ekstensi / path)
+# 2) ^"nama mirip" atau ^'nama mirip' atau ^nama_mirip (tanpa ekstensi untuk cari file mirip)
+CARET_TOKEN_PATTERN = re.compile(
+    r"""(?<!\S)\^(?:
+        "([^"]+)"
+        | '([^']+)'
+        | ([^\s"']+)
+    )""",
+    re.VERBOSE,
 )
 
 
@@ -67,7 +90,6 @@ def build_active_request_contents(history: list, max_pairs: int = 4) -> list:
     past_history = history[:last_user_idx]
     active_turn = history[last_user_idx:]
 
-    # Sisakan ruang untuk 1 pasang turn aktif yang sedang berlangsung
     prior_pairs = max(0, max_pairs - 1)
     prior_chat = build_chat_only_window(past_history, max_pairs=prior_pairs)
 
@@ -92,63 +114,303 @@ def _guess_image_mime_type(path: Path) -> str:
     if mime_type and mime_type.startswith("image/"):
         return mime_type
     ext = path.suffix.lower()
-    if ext in (".jpg", ".jpeg"):
+    if ext in (".jpg", ".jpeg", ".jpe", ".jfif"):
         return "image/jpeg"
     return f"image/{ext.lstrip('.')}"
 
 
-def _collect_image_parts(prompt: str, work_dir: Path) -> list[types.Part]:
+def _iter_image_files_recursive(root: Path) -> list[Path]:
+    if not root.exists() or not root.is_dir():
+        return []
+    results: list[Path] = []
+    for p in root.rglob("*"):
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+            results.append(p.resolve())
+    return results
+
+
+def _find_exact_image(raw_target: str, work_dir: Path) -> Path | None:
+    expanded = Path(raw_target).expanduser()
+    if expanded.suffix.lower() not in IMAGE_EXTS:
+        return None
+
+    direct_candidates = (
+        [expanded] if expanded.is_absolute() else [work_dir / expanded, expanded]
+    )
+    for cand in direct_candidates:
+        if cand.is_file() and cand.suffix.lower() in IMAGE_EXTS:
+            return cand.resolve()
+
+    target_name = expanded.name.lower()
+    search_roots = [
+        work_dir,
+        Path.home() / "Pictures",
+        Path.home() / "Downloads",
+        Path.home() / "Desktop",
+    ]
+    for root in search_roots:
+        for img_path in _iter_image_files_recursive(root):
+            if img_path.name.lower() == target_name:
+                return img_path
+
+    return None
+
+
+def _find_similar_images(query_stem: str, work_dir: Path) -> list[Path]:
+    q = query_stem.strip().lower()
+    if not q:
+        return []
+
+    search_roots = [
+        work_dir,
+        Path.home() / "Pictures",
+        Path.home() / "Downloads",
+        Path.home() / "Desktop",
+    ]
+
+    exact_stem_matches: list[Path] = []
+    partial_stem_matches: list[Path] = []
+    seen: set[Path] = set()
+
+    for root in search_roots:
+        for img_path in _iter_image_files_recursive(root):
+            if img_path in seen:
+                continue
+            seen.add(img_path)
+            stem = img_path.stem.lower()
+            if stem == q:
+                exact_stem_matches.append(img_path)
+            elif q in stem:
+                partial_stem_matches.append(img_path)
+
+        if root == work_dir and (exact_stem_matches or partial_stem_matches):
+            break
+
+    return exact_stem_matches or partial_stem_matches
+
+
+def _resolve_and_attach_path(
+    resolved_input: Path,
+    image_parts: list[types.Part],
+    seen_paths: set[Path],
+    errors: list[str],
+    matched_via_search: bool = False,
+) -> None:
+    try:
+        resolved = resolved_input.expanduser().resolve()
+    except Exception as exc:
+        errors.append(f"Path gambar tidak valid '{resolved_input}': {exc}")
+        return
+
+    if not resolved.is_file() or resolved.suffix.lower() not in IMAGE_EXTS:
+        errors.append(f"File gambar tidak valid: {resolved}")
+        return
+
+    size_bytes = resolved.stat().st_size
+    if size_bytes > MAX_IMAGE_BYTES:
+        size_mb = size_bytes / (1024 * 1024)
+        errors.append(
+            f"Gambar '{resolved.name}' dilewati karena ukurannya {size_mb:.2f} MB (batas maksimal 8 MB)."
+        )
+        return
+
+    if resolved in seen_paths:
+        return
+
+    mime_type = _guess_image_mime_type(resolved)
+    image_parts.append(
+        types.Part.from_bytes(
+            data=resolved.read_bytes(),
+            mime_type=mime_type,
+        )
+    )
+    seen_paths.add(resolved)
+
+    via_label = f" (ditemukan: {resolved.name})" if matched_via_search else ""
+    print(
+        ACTIVE_THEME.colorize(
+            f"  [step 0] attach_image: {resolved.name} ({mime_type}){via_label}",
+            ACTIVE_THEME.image,
+        ),
+        flush=True,
+    )
+
+
+def _extract_and_attach_images(
+    prompt: str,
+    work_dir: Path,
+    initial_paths: list[Path] | None = None,
+) -> tuple[str, list[types.Part], list[str]]:
     image_parts: list[types.Part] = []
     seen_paths: set[Path] = set()
+    errors: list[str] = []
 
-    def _try_attach(candidate: Path) -> None:
-        resolved = candidate.resolve()
-        if resolved in seen_paths or not resolved.is_file():
-            return
-        if resolved.suffix.lower() not in IMAGE_EXTS:
-            return
-        if resolved.stat().st_size > MAX_IMAGE_BYTES:
-            return
-
-        mime_type = _guess_image_mime_type(resolved)
-        image_parts.append(
-            types.Part.from_bytes(
-                data=resolved.read_bytes(),
-                mime_type=mime_type,
-            )
+    for extra_path in initial_paths or []:
+        _resolve_and_attach_path(
+            extra_path,
+            image_parts,
+            seen_paths,
+            errors,
+            matched_via_search=False,
         )
-        seen_paths.add(resolved)
+
+    def _handle_token(match: re.Match) -> str:
+        raw_target = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not raw_target:
+            return ""
+
+        has_image_ext = Path(raw_target).suffix.lower() in IMAGE_EXTS
+
+        if has_image_ext:
+            exact = _find_exact_image(raw_target, work_dir)
+            if not exact:
+                errors.append(f"File gambar tidak ditemukan: {raw_target}")
+                return ""
+            _resolve_and_attach_path(
+                exact, image_parts, seen_paths, errors, matched_via_search=False
+            )
+            return ""
+
+        matches = _find_similar_images(raw_target, work_dir)
+        if not matches:
+            errors.append(f"Tidak ada file gambar yang cocok dengan '&{raw_target}'.")
+            return ""
+
+        if len(matches) == 1:
+            _resolve_and_attach_path(
+                matches[0], image_parts, seen_paths, errors, matched_via_search=True
+            )
+            return ""
+
+        names = ", ".join(m.name for m in matches[:5])
+        errors.append(
+            f"Ditemukan beberapa file mirip '&{raw_target}': {names}. Sebutkan nama lengkapnya (misal &{matches[0].name})."
+        )
+        return ""
+
+    cleaned_prompt = re.sub(
+        r"\s{2,}", " ", AND_TOKEN_PATTERN.sub(_handle_token, prompt)
+    ).strip()
+
+    for err in errors:
         print(
-            ACTIVE_THEME.colorize(
-                f"  [step 0] attach_image: {resolved.name} ({mime_type})",
-                ACTIVE_THEME.image,
-            ),
+            ACTIVE_THEME.colorize(f"  [!] {err}", ACTIVE_THEME.step),
             flush=True,
         )
 
-    # 1. Path / nama file eksplisit di prompt
-    for match in IMAGE_PATH_PATTERN.finditer(prompt):
-        raw_path = (match.group(1) or match.group(2) or "").strip()
-        if not raw_path:
-            continue
-        p = Path(raw_path).expanduser()
-        _try_attach(p if p.is_absolute() else work_dir / p)
+    return cleaned_prompt, image_parts, errors
 
-    # 2. Fallback bila prompt menyebut gambar/foto tanpa nama file eksplisit
-    if not image_parts and GENERIC_IMAGE_WORDS.search(prompt):
-        candidates = sorted(
-            (
-                f
-                for f in work_dir.iterdir()
-                if f.is_file() and f.suffix.lower() in IMAGE_EXTS
-            ),
-            key=lambda f: f.stat().st_mtime,
-            reverse=True,
+
+def _resolve_and_attach_doc(
+    doc_input: Path,
+    doc_blocks: list[str],
+    seen_docs: set[Path],
+    errors: list[str],
+    matched_via_search: bool = False,
+) -> None:
+    try:
+        resolved = doc_input.expanduser().resolve()
+    except Exception as exc:
+        errors.append(f"Path dokumen tidak valid '{doc_input}': {exc}")
+        return
+
+    if not resolved.is_file() or resolved.suffix.lower() not in DOC_EXTS:
+        errors.append(f"File dokumen tidak valid atau format tidak didukung: {resolved}")
+        return
+
+    size_bytes = resolved.stat().st_size
+    if size_bytes > MAX_DOC_BYTES:
+        size_mb = size_bytes / (1024 * 1024)
+        errors.append(
+            f"Dokumen '{resolved.name}' dilewati karena ukurannya {size_mb:.2f} MB (batas maksimal 15 MB)."
         )
-        if candidates:
-            _try_attach(candidates[0])
+        return
 
-    return image_parts
+    if resolved in seen_docs:
+        return
+
+    try:
+        payload = extract_document_payload(resolved)
+    except Exception as exc:
+        errors.append(f"Gagal membaca dokumen '{resolved.name}': {exc}")
+        return
+
+    doc_blocks.append(payload)
+    seen_docs.add(resolved)
+
+    via_label = f" (ditemukan: {resolved.name})" if matched_via_search else ""
+    print(
+        ACTIVE_THEME.colorize(
+            f"  [step 0] attach_doc: {resolved.name}{via_label}",
+            ACTIVE_THEME.image,
+        ),
+        flush=True,
+    )
+
+
+def _extract_and_attach_docs(
+    prompt: str,
+    work_dir: Path,
+    initial_doc_paths: list[Path] | None = None,
+) -> tuple[str, list[str], list[str]]:
+    doc_blocks: list[str] = []
+    seen_docs: set[Path] = set()
+    errors: list[str] = []
+
+    for extra_doc in initial_doc_paths or []:
+        _resolve_and_attach_doc(
+            extra_doc,
+            doc_blocks,
+            seen_docs,
+            errors,
+            matched_via_search=False,
+        )
+
+    def _handle_caret_token(match: re.Match) -> str:
+        raw_target = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not raw_target:
+            return ""
+
+        has_doc_ext = Path(raw_target).suffix.lower() in DOC_EXTS
+
+        if has_doc_ext:
+            exact = find_exact_document(raw_target, work_dir)
+            if not exact:
+                errors.append(f"File dokumen tidak ditemukan: {raw_target}")
+                return ""
+            _resolve_and_attach_doc(
+                exact, doc_blocks, seen_docs, errors, matched_via_search=False
+            )
+            return ""
+
+        matches = find_similar_documents(raw_target, work_dir)
+        if not matches:
+            errors.append(f"Tidak ada file dokumen yang cocok dengan '^{raw_target}'.")
+            return ""
+
+        if len(matches) == 1:
+            _resolve_and_attach_doc(
+                matches[0], doc_blocks, seen_docs, errors, matched_via_search=True
+            )
+            return ""
+
+        names = ", ".join(m.name for m in matches[:5])
+        errors.append(
+            f"Ditemukan beberapa dokumen mirip '^{raw_target}': {names}. Sebutkan nama lengkapnya (misal ^{matches[0].name})."
+        )
+        return ""
+
+    cleaned_prompt = re.sub(
+        r"\s{2,}", " ", CARET_TOKEN_PATTERN.sub(_handle_caret_token, prompt)
+    ).strip()
+
+    for err in errors:
+        print(
+            ACTIVE_THEME.colorize(f"  [!] {err}", ACTIVE_THEME.step),
+            flush=True,
+        )
+
+    return cleaned_prompt, doc_blocks, errors
 
 
 def _extract_model_content(response) -> types.Content | None:
@@ -176,6 +438,8 @@ def run_agent_turn(
     system_instruction: str,
     max_steps: int = 10,
     max_chat_pairs: int = 4,
+    extra_image_paths: list[Path] | None = None,
+    extra_doc_paths: list[Path] | None = None,
 ) -> str:
     if history and getattr(history[-1], "role", None) == "model":
         history.append(
@@ -185,8 +449,39 @@ def run_agent_turn(
             )
         )
 
-    user_parts: list[types.Part] = [types.Part.from_text(text=user_prompt)]
-    user_parts.extend(_collect_image_parts(user_prompt, work_dir))
+    cleaned_after_img, attached_parts, image_errors = _extract_and_attach_images(
+        user_prompt,
+        work_dir,
+        initial_paths=extra_image_paths,
+    )
+    cleaned_prompt, doc_blocks, doc_errors = _extract_and_attach_docs(
+        cleaned_after_img,
+        work_dir,
+        initial_doc_paths=extra_doc_paths,
+    )
+
+    all_errors = image_errors + doc_errors
+    if all_errors and not attached_parts and not doc_blocks:
+        return "\n".join(f"[!] {err}" for err in all_errors)
+
+    if cleaned_prompt:
+        base_text = cleaned_prompt
+    elif doc_blocks and attached_parts:
+        base_text = "Tolong rangkum dokumen dan analisis gambar yang dilampirkan."
+    elif doc_blocks:
+        base_text = "Tolong rangkum dan jelaskan isi dokumen yang dilampirkan."
+    elif attached_parts:
+        base_text = "Tolong analisis gambar yang dilampirkan."
+    else:
+        base_text = user_prompt
+
+    if doc_blocks:
+        final_text_prompt = f"{base_text}\n\n" + "\n\n".join(doc_blocks)
+    else:
+        final_text_prompt = base_text
+
+    user_parts: list[types.Part] = [types.Part.from_text(text=final_text_prompt)]
+    user_parts.extend(attached_parts)
 
     history.append(
         types.Content(
@@ -195,7 +490,7 @@ def run_agent_turn(
         )
     )
 
-    shell_tool = get_shell_tool_declaration()
+    agent_tools = get_agent_tools()
     last_call_signature = None
     repeat_count = 0
 
@@ -209,7 +504,7 @@ def run_agent_turn(
             model=model,
             contents=contents_to_send,
             system_instruction=system_instruction,
-            tool=shell_tool,
+            tool=agent_tools,
         )
 
         model_content = _extract_model_content(response)
@@ -231,7 +526,7 @@ def run_agent_turn(
         for fc in function_calls:
             fn_name = fc.name
             fn_args = dict(fc.args or {})
-            sig = f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}"
+            sig = f"{fn_name}:{json.dumps(fn_args, sort_keys=True, default=str)}"
 
             if sig == last_call_signature:
                 repeat_count += 1
@@ -273,6 +568,35 @@ def run_agent_turn(
                         flush=True,
                     )
                     result = run_shell(command=cmd, cwd=work_dir, timeout=timeout)
+            elif fn_name == "inspect_url":
+                target_url = str(fn_args.get("url", "")).strip()
+                max_chars = int(fn_args.get("max_chars", 8000))
+                print(
+                    ACTIVE_THEME.colorize(
+                        f"  [step {step}] inspect_url: {target_url}",
+                        ACTIVE_THEME.step,
+                    ),
+                    flush=True,
+                )
+                result = {"content": inspect_url(url=target_url, max_chars=max_chars)}
+            elif fn_name == "review_site_pages":
+                start_url = str(fn_args.get("start_url", "")).strip()
+                max_pages = int(fn_args.get("max_pages", 5))
+                max_chars_per_page = int(fn_args.get("max_chars_per_page", 4500))
+                print(
+                    ACTIVE_THEME.colorize(
+                        f"  [step {step}] review_site_pages: {start_url} (max_pages={max_pages})",
+                        ACTIVE_THEME.step,
+                    ),
+                    flush=True,
+                )
+                result = {
+                    "pages": review_site_pages(
+                        start_url=start_url,
+                        max_pages=max_pages,
+                        max_chars_per_page=max_chars_per_page,
+                    )
+                }
             else:
                 print(
                     ACTIVE_THEME.colorize(

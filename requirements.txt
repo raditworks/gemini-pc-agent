@@ -1,2 +1,7 @@
 google-genai
 python-dotenv
+prompt_toolkit
+pypdf
+python-docx
+python-pptx
+openpyxl

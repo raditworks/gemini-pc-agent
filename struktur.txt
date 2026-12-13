@@ -1,19 +1,28 @@
 pc-agent\
-├── .venv\                # Virtual environment Python
-├── .env                  # GEMINI_API_KEY & GEMINI_MODEL=gemini-3.5-flash-lite
-├── .gitignore            # Abaikan .env, .venv, __pycache__
-├── requirements.txt      # google-genai, python-dotenv
-├── main.py               # Entry point CLI + handler perintah /model, /clear, /exit
-├── config.py             # Load env, max_steps, dan folder kerja target
+├── .venv\                      # Virtual environment Python
+├── .env                        # GEMINI_API_KEY, GEMINI_MODEL, dll.
+├── .env.example                # Contoh konfigurasi environment
+├── .gitignore                  # Abaikan .env, .venv, __pycache__, dll.
+├── requirements.txt            # Daftar dependensi Python
+├── list_history.txt            # Catatan riwayat / changelog update
+├── mao.jpg                     # File gambar uji input (& / drag & drop)
+├── main.py                     # Entry point CLI, keybindings, staging & slash command
+├── config.py                   # Load env, system instruction, batas konteks & langkah
 ├── agent\
 │   ├── __init__.py
-│   ├── client.py         # Wrapper API (chat/tool calling + ambil daftar model)
-│   └── loop.py           # Inti agent loop + deteksi loop macet
+│   ├── client.py               # Inisialisasi client Gemini, daftar model & generate step
+│   └── loop.py                 # Agent loop, parsing & / ^, tool calls & deteksi loop macet
 ├── tools\
-│    ├── __init__.py
-│    └── shell.py          # Eksekusi PowerShell via subprocess dengan timeout
-└── ui
 │   ├── __init__.py
-│   └── colors.py 
+│   ├── doc_inspect.py          # Pencarian & ekstraksi isi dokumen multi-format
+│   ├── shell.py                # Eksekusi PowerShell via subprocess + cek perintah berisiko
+│   └── web_inspect.py          # Inspect satu URL & review beberapa halaman situs
+├── ui\
+│   ├── __init__.py
+│   ├── clipboard_img.py        # Baca gambar dari clipboard & kelola file temp
+│   └── colors.py               # Tema warna ANSI & dukungan terminal Windows
+└── vision-test\
+    └── MathildaFigureVersion...  # Sampel aset gambar untuk pengujian vision
 
 .\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt

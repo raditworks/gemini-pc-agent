@@ -56,29 +56,81 @@ def create_client(env_path: Path = Path(__file__).resolve().parent.parent / ".en
     return genai.Client(api_key=api_key)
 
 
-def get_shell_tool_declaration() -> types.Tool:
-    return types.Tool(
-        function_declarations=[
-            types.FunctionDeclaration(
-                name="run_shell",
-                description="Jalankan perintah PowerShell di direktori kerja aktif pada PC Windows.",
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={
-                        "command": types.Schema(
-                            type=types.Type.STRING,
-                            description="Perintah PowerShell yang akan dijalankan.",
-                        ),
-                        "timeout": types.Schema(
-                            type=types.Type.INTEGER,
-                            description="Batas waktu eksekusi dalam detik (default 30).",
-                        ),
-                    },
-                    required=["command"],
+def get_agent_tools() -> list[types.Tool]:
+    return [
+        types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name="run_shell",
+                    description="Jalankan perintah PowerShell di direktori kerja aktif pada PC Windows.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "command": types.Schema(
+                                type=types.Type.STRING,
+                                description="Perintah PowerShell yang akan dijalankan.",
+                            ),
+                            "timeout": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Batas waktu eksekusi dalam detik (default 30).",
+                            ),
+                        },
+                        required=["command"],
+                    ),
                 ),
-            )
-        ]
-    )
+                types.FunctionDeclaration(
+                    name="inspect_url",
+                    description=(
+                        "Ambil judul, ringkasan teks utama, dan tautan internal dari satu URL "
+                        "(http/https) untuk dibaca atau di-review."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "url": types.Schema(
+                                type=types.Type.STRING,
+                                description="Alamat URL lengkap (http atau https).",
+                            ),
+                            "max_chars": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Batas maksimum karakter teks utama yang diambil (default 8000).",
+                            ),
+                        },
+                        required=["url"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="review_site_pages",
+                    description=(
+                        "Telusuri dan ambil isi beberapa halaman pada domain yang sama mulai dari "
+                        "start_url agar AI dapat me-review tiap halaman satu per satu."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "start_url": types.Schema(
+                                type=types.Type.STRING,
+                                description="URL awal halaman web (http atau https).",
+                            ),
+                            "max_pages": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Jumlah maksimal halaman yang diambil (default 5, maks 10).",
+                            ),
+                            "max_chars_per_page": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Batas maksimum karakter per halaman (default 4500).",
+                            ),
+                        },
+                        required=["start_url"],
+                    ),
+                ),
+            ]
+        )
+    ]
+
+
+def get_shell_tool_declaration() -> types.Tool:
+    return get_agent_tools()[0]
 
 
 def generate_step(
@@ -86,11 +138,12 @@ def generate_step(
     model: str,
     contents: list[types.Content],
     system_instruction: str,
-    tool: types.Tool,
+    tool: types.Tool | list[types.Tool],
 ) -> types.GenerateContentResponse:
+    tools_list = tool if isinstance(tool, list) else [tool]
     cfg = types.GenerateContentConfig(
         system_instruction=system_instruction,
-        tools=[tool],
+        tools=tools_list,
     )
     return client.models.generate_content(
         model=model,
