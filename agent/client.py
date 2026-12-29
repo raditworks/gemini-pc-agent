@@ -138,9 +138,15 @@ def generate_step(
     model: str,
     contents: list[types.Content],
     system_instruction: str,
-    tool: types.Tool | list[types.Tool],
+    tool: types.Tool | list[types.Tool] | None = None,
 ) -> types.GenerateContentResponse:
-    tools_list = tool if isinstance(tool, list) else [tool]
+    if tool is None:
+        tools_list = None
+    elif isinstance(tool, list):
+        tools_list = tool
+    else:
+        tools_list = [tool]
+
     cfg = types.GenerateContentConfig(
         system_instruction=system_instruction,
         tools=tools_list,

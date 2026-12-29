@@ -2,9 +2,13 @@ import json
 import mimetypes
 import re
 from pathlib import Path
+from typing import Callable
+
 from google import genai
 from google.genai import types
+
 from agent.client import generate_step, get_agent_tools
+from agent.session_store import SessionStore
 from tools.doc_inspect import (
     DOC_EXTS,
     MAX_DOC_BYTES,
@@ -40,6 +44,8 @@ CARET_TOKEN_PATTERN = re.compile(
     )""",
     re.VERBOSE,
 )
+
+SummarizeFn = Callable[[str], str]
 
 
 def _is_plain_text_turn(content: types.Content) -> bool:
@@ -107,6 +113,133 @@ def estimate_context_chars(contents: list) -> int:
             elif getattr(part, "function_response", None):
                 total += len(str(part.function_response.response or ""))
     return total
+
+
+def compose_system_instruction(
+    base_instruction: str,
+    agents_instruction: str = "",
+    session_summary: str = "",
+) -> str:
+    """Gabungkan core prompt, prioritas AGENTS.md, dan rolling summary sesi aktif."""
+    blocks: list[str] = []
+    if base_instruction.strip():
+        blocks.append(base_instruction.strip())
+    if agents_instruction.strip():
+        blocks.append(
+            "=== WORKSPACE & SOUL INSTRUCTIONS ===\n" + agents_instruction.strip()
+        )
+    if session_summary.strip():
+        blocks.append(
+            "=== RINGKASAN MEMORI SESI (PAIR TERLAMA) ===\n" + session_summary.strip()
+        )
+    return "\n\n".join(blocks)
+
+
+def restore_history_from_session(
+    store: SessionStore,
+    session_id: str,
+    max_pairs: int = 4,
+    include_all: bool = False,
+) -> tuple[list[types.Content], str, list[dict]]:
+    """
+    Bangun ulang `history` (types.Content) dari file .jsonl milik sesi.
+    Default hanya muat `max_pairs` pasang terakhir biar ctx ringan; `include_all=True` untuk dump penuh.
+    """
+    session = store.get_session(session_id) or {}
+    summary = str(session.get("summary") or "").strip()
+    pairs = store.read_all_pairs(session_id)
+    selected = pairs if include_all else pairs[-max(1, max_pairs) :]
+
+    restored: list[types.Content] = []
+    for pair in selected:
+        user_txt = str(pair.get("user") or "").strip()
+        model_txt = str(pair.get("model") or "").strip()
+        atts = pair.get("attachments") or []
+        if atts:
+            user_txt = f"{user_txt}\n[Lampiran sebelumnya: {', '.join(str(a) for a in atts)}]".strip()
+        if user_txt:
+            restored.append(
+                types.Content(role="user", parts=[types.Part.from_text(text=user_txt)])
+            )
+        if model_txt:
+            restored.append(
+                types.Content(role="model", parts=[types.Part.from_text(text=model_txt)])
+            )
+
+    return restored, summary, selected
+
+
+def _default_summarize_text(
+    client: genai.Client,
+    model: str,
+    prompt: str,
+) -> str:
+    """Ringkas overflow pairs tanpa tool calling."""
+    res = generate_step(
+        client=client,
+        model=model,
+        contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
+        system_instruction=(
+            "Kamu adalah compressor memori sesi CLI. Buat ringkasan singkat, padat, "
+            "maksimal 10-12 baris (keputusan teknis, path/file, bug & solusi, tugas tersisa). "
+            "Jangan menyalin log mentah panjang."
+        ),
+        tool=None,
+    )
+    return (getattr(res, "text", None) or "").strip()
+
+
+def compact_session_overflow(
+    store: SessionStore,
+    session_id: str,
+    max_chat_pairs: int,
+    summarize_fn: SummarizeFn,
+    force_all: bool = False,
+) -> tuple[bool, str]:
+    """
+    Ringkas pair yang keluar dari jendela aktif (atau semua pair jika force_all=True)
+    ke dalam `summary` di sessions.db + event di .jsonl.
+    """
+    session = store.get_session(session_id)
+    if not session:
+        return False, ""
+
+    all_pairs = store.read_all_pairs(session_id)
+    if not all_pairs:
+        return False, str(session.get("summary") or "")
+
+    already = int(session.get("summarized_count") or 0)
+    target_end = len(all_pairs) if force_all else max(0, len(all_pairs) - max(1, max_chat_pairs))
+
+    if target_end <= already:
+        return False, str(session.get("summary") or "")
+
+    delta = all_pairs[already:target_end]
+    old_summary = str(session.get("summary") or "").strip()
+
+    transcript = "\n\n".join(
+        f"[Pair {i}]"
+        + (
+            f" [lampiran: {', '.join(str(a) for a in (p.get('attachments') or []))}]"
+            if p.get("attachments")
+            else ""
+        )
+        + f"\nUser: {str(p.get('user') or '').strip()}\nAssistant: {str(p.get('model') or '').strip()}"
+        for i, p in enumerate(delta, start=already + 1)
+    )
+
+    prompt = (
+        f"Ringkasan sebelumnya:\n{old_summary or '(belum ada)'}\n\n"
+        f"Percakapan baru yang perlu dipadatkan:\n{transcript}"
+    )
+
+    new_summary = summarize_fn(prompt).strip()
+    if not new_summary:
+        return False, old_summary
+
+    store.update_summary(session_id, new_summary, target_end)
+    store.append_summary_event(session_id, new_summary, target_end)
+    return True, new_summary
 
 
 def _guess_image_mime_type(path: Path) -> str:
@@ -193,6 +326,7 @@ def _resolve_and_attach_path(
     resolved_input: Path,
     image_parts: list[types.Part],
     seen_paths: set[Path],
+    attached_labels: list[str],
     errors: list[str],
     matched_via_search: bool = False,
 ) -> None:
@@ -225,6 +359,7 @@ def _resolve_and_attach_path(
         )
     )
     seen_paths.add(resolved)
+    attached_labels.append(resolved.name)
 
     via_label = f" (ditemukan: {resolved.name})" if matched_via_search else ""
     print(
@@ -240,9 +375,10 @@ def _extract_and_attach_images(
     prompt: str,
     work_dir: Path,
     initial_paths: list[Path] | None = None,
-) -> tuple[str, list[types.Part], list[str]]:
+) -> tuple[str, list[types.Part], list[str], list[str]]:
     image_parts: list[types.Part] = []
     seen_paths: set[Path] = set()
+    attached_labels: list[str] = []
     errors: list[str] = []
 
     for extra_path in initial_paths or []:
@@ -250,6 +386,7 @@ def _extract_and_attach_images(
             extra_path,
             image_parts,
             seen_paths,
+            attached_labels,
             errors,
             matched_via_search=False,
         )
@@ -267,7 +404,7 @@ def _extract_and_attach_images(
                 errors.append(f"File gambar tidak ditemukan: {raw_target}")
                 return ""
             _resolve_and_attach_path(
-                exact, image_parts, seen_paths, errors, matched_via_search=False
+                exact, image_parts, seen_paths, attached_labels, errors, matched_via_search=False
             )
             return ""
 
@@ -278,7 +415,7 @@ def _extract_and_attach_images(
 
         if len(matches) == 1:
             _resolve_and_attach_path(
-                matches[0], image_parts, seen_paths, errors, matched_via_search=True
+                matches[0], image_parts, seen_paths, attached_labels, errors, matched_via_search=True
             )
             return ""
 
@@ -298,13 +435,14 @@ def _extract_and_attach_images(
             flush=True,
         )
 
-    return cleaned_prompt, image_parts, errors
+    return cleaned_prompt, image_parts, attached_labels, errors
 
 
 def _resolve_and_attach_doc(
     doc_input: Path,
     doc_blocks: list[str],
     seen_docs: set[Path],
+    attached_labels: list[str],
     errors: list[str],
     matched_via_search: bool = False,
 ) -> None:
@@ -337,6 +475,7 @@ def _resolve_and_attach_doc(
 
     doc_blocks.append(payload)
     seen_docs.add(resolved)
+    attached_labels.append(resolved.name)
 
     via_label = f" (ditemukan: {resolved.name})" if matched_via_search else ""
     print(
@@ -352,9 +491,10 @@ def _extract_and_attach_docs(
     prompt: str,
     work_dir: Path,
     initial_doc_paths: list[Path] | None = None,
-) -> tuple[str, list[str], list[str]]:
+) -> tuple[str, list[str], list[str], list[str]]:
     doc_blocks: list[str] = []
     seen_docs: set[Path] = set()
+    attached_labels: list[str] = []
     errors: list[str] = []
 
     for extra_doc in initial_doc_paths or []:
@@ -362,6 +502,7 @@ def _extract_and_attach_docs(
             extra_doc,
             doc_blocks,
             seen_docs,
+            attached_labels,
             errors,
             matched_via_search=False,
         )
@@ -379,7 +520,7 @@ def _extract_and_attach_docs(
                 errors.append(f"File dokumen tidak ditemukan: {raw_target}")
                 return ""
             _resolve_and_attach_doc(
-                exact, doc_blocks, seen_docs, errors, matched_via_search=False
+                exact, doc_blocks, seen_docs, attached_labels, errors, matched_via_search=False
             )
             return ""
 
@@ -390,7 +531,7 @@ def _extract_and_attach_docs(
 
         if len(matches) == 1:
             _resolve_and_attach_doc(
-                matches[0], doc_blocks, seen_docs, errors, matched_via_search=True
+                matches[0], doc_blocks, seen_docs, attached_labels, errors, matched_via_search=True
             )
             return ""
 
@@ -410,7 +551,7 @@ def _extract_and_attach_docs(
             flush=True,
         )
 
-    return cleaned_prompt, doc_blocks, errors
+    return cleaned_prompt, doc_blocks, attached_labels, errors
 
 
 def _extract_model_content(response) -> types.Content | None:
@@ -440,6 +581,13 @@ def run_agent_turn(
     max_chat_pairs: int = 4,
     extra_image_paths: list[Path] | None = None,
     extra_doc_paths: list[Path] | None = None,
+    session_store: SessionStore | None = None,
+    session_id: str | None = None,
+    agents_instruction: str = "",
+    session_summary: str = "",
+    auto_compact: bool = True,
+    summary_model: str | None = None,
+    on_session_created: Callable[[str], None] | None = None,
 ) -> str:
     if history and getattr(history[-1], "role", None) == "model":
         history.append(
@@ -449,12 +597,12 @@ def run_agent_turn(
             )
         )
 
-    cleaned_after_img, attached_parts, image_errors = _extract_and_attach_images(
+    cleaned_after_img, attached_parts, img_labels, image_errors = _extract_and_attach_images(
         user_prompt,
         work_dir,
         initial_paths=extra_image_paths,
     )
-    cleaned_prompt, doc_blocks, doc_errors = _extract_and_attach_docs(
+    cleaned_prompt, doc_blocks, doc_labels, doc_errors = _extract_and_attach_docs(
         cleaned_after_img,
         work_dir,
         initial_doc_paths=extra_doc_paths,
@@ -490,9 +638,34 @@ def run_agent_turn(
         )
     )
 
+    # Siapkan sesi aktif jika SessionStore dipakai
+    active_session_id = session_id
+    active_summary = session_summary
+    if session_store is not None:
+        if not active_session_id:
+            created = session_store.create_session(
+                work_dir=str(work_dir),
+                model=model,
+                title="Sesi baru",
+            )
+            active_session_id = str(created["id"])
+            if on_session_created:
+                on_session_created(active_session_id)
+        else:
+            sess_row = session_store.get_session(active_session_id)
+            if sess_row and not active_summary:
+                active_summary = str(sess_row.get("summary") or "").strip()
+
+    effective_system_instruction = compose_system_instruction(
+        base_instruction=system_instruction,
+        agents_instruction=agents_instruction,
+        session_summary=active_summary,
+    )
+
     agent_tools = get_agent_tools()
     last_call_signature = None
     repeat_count = 0
+    final_reply = ""
 
     for step in range(1, max_steps + 1):
         contents_to_send = build_active_request_contents(
@@ -503,7 +676,7 @@ def run_agent_turn(
             client=client,
             model=model,
             contents=contents_to_send,
-            system_instruction=system_instruction,
+            system_instruction=effective_system_instruction,
             tool=agent_tools,
         )
 
@@ -518,8 +691,10 @@ def run_agent_turn(
             if getattr(response, "candidates", None):
                 finish_reason = getattr(response.candidates[0], "finish_reason", None)
             if not final_text and finish_reason:
-                return f"(Selesai tanpa teks, finish_reason={finish_reason})"
-            return final_text or "(Tugas selesai tanpa pesan teks.)"
+                final_reply = f"(Selesai tanpa teks, finish_reason={finish_reason})"
+            else:
+                final_reply = final_text or "(Tugas selesai tanpa pesan teks.)"
+            break
 
         response_parts: list[types.Part] = []
 
@@ -535,10 +710,11 @@ def run_agent_turn(
                 repeat_count = 1
 
             if repeat_count >= 3:
-                return (
+                final_reply = (
                     f"[Dihentikan] Model mengulang tool `{fn_name}` dengan argumen yang sama "
                     f"{repeat_count} kali berturut-turut."
                 )
+                break
 
             if fn_name == "run_shell":
                 cmd = str(fn_args.get("command", "")).strip()
@@ -618,9 +794,42 @@ def run_agent_turn(
                 )
             )
 
-        history.append(types.Content(role="user", parts=response_parts))
+        if final_reply:
+            break
 
-    return f"[Batas langkah tercapai] Tugas belum selesai setelah {max_steps} langkah."
+        history.append(types.Content(role="user", parts=response_parts))
+    else:
+        final_reply = f"[Batas langkah tercapai] Tugas belum selesai setelah {max_steps} langkah."
+
+    # Simpan pair ke .jsonl + update indeks SQLite + auto-compact overflow
+    if session_store is not None and active_session_id:
+        attachments_meta = [f"img:{n}" for n in img_labels] + [f"doc:{n}" for n in doc_labels]
+        session_store.append_pair(
+            session_id=active_session_id,
+            user_text=cleaned_prompt or user_prompt,
+            model_text=final_reply,
+            attachments=attachments_meta,
+        )
+        if auto_compact:
+            comp_model = summary_model or model
+            compacted, new_sum = compact_session_overflow(
+                store=session_store,
+                session_id=active_session_id,
+                max_chat_pairs=max_chat_pairs,
+                summarize_fn=lambda p: _default_summarize_text(client, comp_model, p),
+                force_all=False,
+            )
+            if compacted:
+                print(
+                    ACTIVE_THEME.colorize(
+                        "  [memory] Rolling summary sesi diperbarui.",
+                        ACTIVE_THEME.step,
+                    ),
+                    flush=True,
+                )
+            _ = new_sum
+
+    return final_reply
 
 
 def format_token_badge(tokens: int) -> str:
