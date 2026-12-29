@@ -340,6 +340,18 @@ def _stage_doc_paths(
 
     return added
 
+def _is_explicit_path_token(raw_match: str, token: str) -> bool:
+    stripped_raw = raw_match.lstrip()
+    if stripped_raw.startswith("&") or stripped_raw.startswith("^"):
+        return False
+    if token.startswith(("file://", "~", "/", "\\")):
+        return True
+    if len(token) >= 2 and token[1] == ":" and token[0].isalpha():
+        return True
+    # Drag-and-drop path biasanya punya separator folder atau diapit kutip
+    if "/" in token or "\\" in token:
+        return True
+    return False
 
 def _extract_drag_and_drop_media(
     text: str,
@@ -351,25 +363,32 @@ def _extract_drag_and_drop_media(
         return text
 
     def _replace_if_dropped_file(match: re.Match) -> str:
-        token = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        raw_match = match.group(0)
+        quoted = match.group(1)
+        token = (quoted or match.group(2) or match.group(3) or "").strip()
         if not token:
-            return match.group(0)
+            return raw_match
 
         if token.startswith("&") or token.startswith("^"):
-            return match.group(0)
+            return raw_match
 
-        candidate = Path(token).expanduser()
+        # Kalau bukan quoted path, wajib terlihat seperti path eksplisit/drop
+        if not quoted and not _is_explicit_path_token(raw_match, token):
+            return raw_match
+
+        cleaned_token = token.removeprefix("file:///").removeprefix("file://")
+        candidate = Path(cleaned_token).expanduser()
         ext = candidate.suffix.lower()
         if ext not in IMAGE_EXTS and ext not in DOC_EXTS:
-            return match.group(0)
+            return raw_match
 
         try:
             resolved = candidate.resolve()
         except Exception:
-            return match.group(0)
+            return raw_match
 
         if not resolved.is_file():
-            return match.group(0)
+            return raw_match
 
         if ext in IMAGE_EXTS:
             _stage_image_paths([resolved], staged_images, temp_clip_images, is_temp=False)
@@ -379,11 +398,10 @@ def _extract_drag_and_drop_media(
             _stage_doc_paths([resolved], staged_docs)
             return ""
 
-        return match.group(0)
+        return raw_match
 
     cleaned = DND_PATH_RE.sub(_replace_if_dropped_file, text)
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
-
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 def _pick_document_file(work_dir: Path) -> Path | None:
     try:
