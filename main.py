@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from typing import Any
 from google.genai import errors
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
@@ -619,7 +620,7 @@ def _print_session_transcript(
         include_all=show_all,
     )
     session_meta = store.get_session(session_id) or {}
-    title = session_meta.get("title", session_id)
+    title = str(session_meta.get("title") or session_id)
     print(f"\n--- Resume: {title} ({session_id}) ---")
     if summary:
         print(ACTIVE_THEME.colorize(f"[Summary]\n{summary}", ACTIVE_THEME.step))
@@ -631,13 +632,40 @@ def _print_session_transcript(
             user_txt = str(pair.get("user") or "")
             model_txt = str(pair.get("model") or "")
             atts = pair.get("attachments") or []
-            att_suffix = f" [{' ,'.join(str(a) for a in atts)}]" if atts else ""
+            att_suffix = f" [{', '.join(str(a) for a in atts)}]" if atts else ""
             print(ACTIVE_THEME.colorize(f"\n> {user_txt}{att_suffix}", ACTIVE_THEME.user))
             _print_ai_markdown(model_txt, animate=False)
 
     print("--- Siap lanjut ---")
     return restored_history, summary
 
+def _resolve_resume_target(
+    store: SessionStore,
+    arg: str,
+    work_dir: str,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    token = arg.strip()
+    if not token:
+        return store.get_last_active(work_dir=work_dir), []
+
+    if token.isdigit():
+        rows = store.list_sessions(limit=200)
+        idx = int(token) - 1
+        if 0 <= idx < len(rows):
+            return rows[idx], []
+        return None, []
+
+    exact = store.get_session(token)
+    if exact is not None:
+        return exact, []
+
+    matches = store.find_sessions_by_prefix(token, limit=20)
+    if len(matches) == 1:
+        return matches[0], []
+    if len(matches) > 1:
+        return None, matches
+
+    return None, []
 
 def handle_slash_command(
     raw_input: str,
@@ -694,18 +722,38 @@ def handle_slash_command(
         return True, current_model, work_dir, max_chat_pairs, active_session_id, session_summary, loaded_agents
 
     if cmd == "/resume":
-        show_all = arg.lower() == "all"
-        target = store.get_last_active(work_dir=work_dir)
-        if not target:
-            print("Belum ada sesi untuk di-resume.")
+        raw_arg = arg.strip()
+        if raw_arg.lower() == "all":
+            rows = store.list_sessions(limit=50)
+            if not rows:
+                print("Belum ada sesi tersimpan.")
+            else:
+                for i, r in enumerate(rows, start=1):
+                    title = str(r.get("title") or "(tanpa judul)")
+                    print(f"{i}. {r['id']} - {title}")
             return True, current_model, work_dir, max_chat_pairs, active_session_id, session_summary, loaded_agents
+
+        target, ambiguous = _resolve_resume_target(store, raw_arg, work_dir=work_dir)
+        if ambiguous:
+            print(f"ID sesi ambigu untuk '{raw_arg}', pilih salah satu:")
+            for r in ambiguous[:10]:
+                print(f"  - {r['id']}")
+            return True, current_model, work_dir, max_chat_pairs, active_session_id, session_summary, loaded_agents
+
+        if not target:
+            if not raw_arg:
+                print("Belum ada sesi untuk di-resume.")
+            else:
+                print(f"Sesi tidak ditemukan: {raw_arg}")
+            return True, current_model, work_dir, max_chat_pairs, active_session_id, session_summary, loaded_agents
+
         sid = str(target["id"])
         store.set_last_active(sid)
         restored, new_summary = _print_session_transcript(
             store=store,
             session_id=sid,
             max_chat_pairs=max_chat_pairs,
-            show_all=show_all,
+            show_all=False,
         )
         history[:] = restored
         model_out = str(target.get("model") or current_model)

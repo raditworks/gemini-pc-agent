@@ -142,6 +142,27 @@ class SessionStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def find_sessions_by_prefix(self, prefix: str, limit: int = 20) -> list[dict[str, Any]]:
+        cleaned = prefix.strip()
+        if not cleaned:
+            return []
+        escaped = (
+            cleaned.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE id LIKE ? ESCAPE '\\'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (f"{escaped}%", limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def set_last_active(self, session_id: str) -> None:
         now = _now_iso()
         with self._connect() as conn:
