@@ -37,6 +37,155 @@ from ui.clipboard_img import (
 )
 from ui.colors import ACTIVE_THEME, enable_windows_ansi
 
+import time
+from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.theme import Theme
+
+_CONSOLE = Console(
+    theme=Theme({
+        "markdown.h1": "bold bright_white",
+        "markdown.h2": "bold bright_white",
+        "markdown.h3": "bold white",
+        "markdown.h4": "white",
+        "markdown.block_quote": "cyan",
+        "markdown.hr": "bright_black",
+    })
+)
+
+from rich import box
+from rich.console import Group
+from rich.table import Table
+
+_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _split_cells(line: str) -> list[str]:
+    stripped = line.strip().strip("|")
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _parse_align(sep_line: str) -> list[str]:
+    cells = _split_cells(sep_line)
+    aligns: list[str] = []
+    for cell in cells:
+        left = cell.startswith(":")
+        right = cell.endswith(":")
+        if left and right:
+            aligns.append("center")
+        elif right:
+            aligns.append("right")
+        else:
+            aligns.append("left")
+    return aligns
+
+
+def _build_rich_table(lines: list[str]) -> Table | None:
+    if len(lines) < 2 or not _TABLE_SEP_RE.match(lines[1]):
+        return None
+
+    headers = _split_cells(lines[0])
+    aligns = _parse_align(lines[1])
+
+    table = Table(
+        box=box.ROUNDED,
+        show_lines=True,          # garis horizontal antar baris juga muncul
+        border_style="cyan",
+        header_style="bold bright_white",
+        padding=(0, 1),
+    )
+
+    for idx, col_name in enumerate(headers):
+        justify = aligns[idx] if idx < len(aligns) else "left"
+        table.add_column(Markdown(col_name), justify=justify)
+
+    for row_line in lines[2:]:
+        cells = _split_cells(row_line)
+        if len(cells) < len(headers):
+            cells.extend([""] * (len(headers) - len(cells)))
+        elif len(cells) > len(headers):
+            cells = cells[: len(headers)]
+        table.add_row(*(Markdown(c) for c in cells))
+
+    return table
+
+
+def _compile_renderables(text: str) -> list:
+    """Pisahkan teks menjadi Markdown biasa dan Table kotak penuh."""
+    lines = text.splitlines()
+    renderables: list = []
+    md_buf: list[str] = []
+    i = 0
+
+    while i < len(lines):
+        # Deteksi blok tabel GFM: baris header + baris separator + minimal 1 baris data
+        if (
+            i + 2 < len(lines)
+            and _TABLE_ROW_RE.match(lines[i])
+            and _TABLE_SEP_RE.match(lines[i + 1])
+            and _TABLE_ROW_RE.match(lines[i + 2])
+        ):
+            if md_buf:
+                renderables.append(Markdown("\n".join(md_buf)))
+                md_buf.clear()
+
+            table_lines = [lines[i], lines[i + 1]]
+            i += 2
+            while i < len(lines) and _TABLE_ROW_RE.match(lines[i]):
+                table_lines.append(lines[i])
+                i += 1
+
+            tbl = _build_rich_table(table_lines)
+            if tbl is not None:
+                renderables.append(tbl)
+            else:
+                renderables.append(Markdown("\n".join(table_lines)))
+            continue
+
+        md_buf.append(lines[i])
+        i += 1
+
+    if md_buf:
+        renderables.append(Markdown("\n".join(md_buf)))
+
+    return renderables
+
+
+def _print_ai_markdown(
+    text: str,
+    animate: bool = True,
+    chunk_size: int = 48,
+    delay: float = 0.012,
+    skip_above: int = 1500,
+) -> None:
+    if not text:
+        return
+
+    final_group = Group(*_compile_renderables(text))
+
+    if not animate or len(text) > skip_above or not _CONSOLE.is_terminal:
+        _CONSOLE.print(final_group)
+        return
+
+    rendered = ""
+    try:
+        with Live(
+            Markdown(""),
+            console=_CONSOLE,
+            refresh_per_second=24,
+            transient=True,
+        ) as live:
+            for i in range(0, len(text), chunk_size):
+                rendered += text[i : i + chunk_size]
+                live.update(Group(*_compile_renderables(rendered)))
+                time.sleep(delay)
+        _CONSOLE.print(final_group)
+    except KeyboardInterrupt:
+        _CONSOLE.print(final_group)
+# endl
+
 ERROR_COLOR = "\033[91m"
 V_TOKEN_RE = re.compile(r"(?<!\S)&v(?=\s|$)", re.IGNORECASE)
 DND_PATH_RE = re.compile(
@@ -466,7 +615,7 @@ def _print_session_transcript(
             atts = pair.get("attachments") or []
             att_suffix = f" [{' ,'.join(str(a) for a in atts)}]" if atts else ""
             print(ACTIVE_THEME.colorize(f"\n> {user_txt}{att_suffix}", ACTIVE_THEME.user))
-            print(ACTIVE_THEME.colorize(model_txt, ACTIVE_THEME.ai))
+            _print_ai_markdown(model_txt, animate=False)
 
     print("--- Siap lanjut ---")
     return restored_history, summary
@@ -869,8 +1018,8 @@ def main() -> None:
                     if latest_sess:
                         session_summary = str(latest_sess.get("summary") or "")
 
-                ai_output = ACTIVE_THEME.colorize(output, ACTIVE_THEME.ai)
-                print(f"\n{ai_output}")
+                print()
+                _print_ai_markdown(output, animate=True)
 
                 refreshed_sys = compose_system_instruction(
                     base_instruction=config.SYSTEM_INSTRUCTION,

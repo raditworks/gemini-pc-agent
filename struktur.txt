@@ -1,27 +1,32 @@
-pc-agent\
-├── .venv\                      # Virtual environment Python
-├── .env                        # GEMINI_API_KEY, GEMINI_MODEL, dll.
-├── .env.example                # Contoh konfigurasi environment
-├── .gitignore                  # Abaikan .env, .venv, __pycache__, dll.
-├── requirements.txt            # Daftar dependensi Python
-├── list_history.txt            # Catatan riwayat / changelog update
-├── mao.jpg                     # File gambar uji input (& / drag & drop)
-├── main.py                     # Entry point CLI, keybindings, staging & slash command
-├── config.py                   # Load env, system instruction, batas konteks & langkah
-├── agent\
+pc-agent/
+├── .venv/                # Virtual environment Python
+├── .env                  # Konfigurasi lokal (diabaikan oleh Git)
+├── .env.example          # Template variabel lingkungan
+├── .gitignore            # Daftar file/folder yang diabaikan Git (termasuk sessions/)
+├── AGENTS.md.example     # Instruksi / persona default aplikasi (opsional)
+├── requirements.txt      # Dependensi Python (google-genai, python-dotenv, prompt_toolkit, pypdf, python-docx, python-pptx, openpyxl, Pillow, requests, beautifulsoup4, rich)
+├── config.py             # Pemuatan konfigurasi, direktori kerja, dan integrasi instruksi
+├── main.py               # Entry point CLI, keybinding, staging, dan handler perintah slash
+├── sessions/             # Penyimpanan sesi lokal (diabaikan Git; jangan di-push)
+│   ├── sessions.db       # Indeks metadata, pointer sesi aktif, dan ringkasan compaction
+│   └── logs/             # Riwayat percakapan append-only per sesi (*.jsonl)
+├── agent/
 │   ├── __init__.py
-│   ├── client.py               # Inisialisasi client Gemini, daftar model & generate step
-│   └── loop.py                 # Agent loop, parsing & / ^, tool calls & deteksi loop macet
-├── tools\
+│   ├── client.py         # Inisialisasi client Gemini, setup API key, dan tool calling
+│   ├── loop.py           # Agent loop, parsing lampiran (& / ^), deteksi loop macet, dan token badge
+│   └── session_store.py       # SessionStore (SQLite + .jsonl) dan logika rolling compaction
+│   └── instructions.py 
+├── tools/
 │   ├── __init__.py
-│   ├── doc_inspect.py          # Pencarian & ekstraksi isi dokumen multi-format
-│   ├── shell.py                # Eksekusi PowerShell via subprocess + cek perintah berisiko
-│   └── web_inspect.py          # Inspect satu URL & review beberapa halaman situs
-├── ui\
+│   ├── doc_inspect.py    # Pencarian dan ekstraksi isi dokumen multi-format
+│   ├── shell.py          # Eksekusi PowerShell via subprocess dengan timeout & cek perintah berisiko
+│   └── web_inspect.py    # Inspect satu URL dan review beberapa halaman situs
+├── ui/
 │   ├── __init__.py
-│   ├── clipboard_img.py        # Baca gambar dari clipboard & kelola file temp
-│   └── colors.py               # Tema warna ANSI & dukungan terminal Windows
-└── vision-test\
+│   ├── clipboard_img.py  # Baca gambar dari clipboard dan kelola file temp
+│   └── colors.py         # Tema warna output CLI
+└── vision-test/          # Sampel aset gambar untuk pengujian vision
+    ├── mao.jpg                   # File gambar uji input
     └── MathildaFigureVersion...  # Sampel aset gambar untuk pengujian vision
 
 .\.venv\Scripts\python.exe main.py

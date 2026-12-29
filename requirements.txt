@@ -8,3 +8,4 @@ openpyxl
 Pillow
 requests
 beautifulsoup4
+rich
